@@ -1,0 +1,6 @@
+.venv/
+resultats/
+__pycache__/
+processeur/simdjson*
+processeur/bin/
+processeur/build/

@@ -28,7 +28,7 @@
 #ifdef _OPENMP
 #include <omp.h>
 #else
-#warning "OpenMP non active. Compiler avec -fopenmp pour le traitement parallele."
+// OpenMP absent : execution sur un seul thread (#warning retire, MSVC ne le connait pas)
 static int omp_get_thread_num() { return 0; }
 static int omp_get_max_threads() { return 1; }
 #endif
@@ -235,11 +235,26 @@ struct BlocFichier {
 };
 
 // ---------------------------------------------------------------------------
-// Extraction de mots (ASCII uniquement, faible allocation)
+// Extraction de mots (UTF-8, faible allocation)
 // ---------------------------------------------------------------------------
 
 inline bool est_caractere_mot(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    // CORRECTION : les octets >= 0x80 (lettres accentuees UTF-8) font partie
+    // du mot. Avant, "donnees" accentue devenait "donn" et "reseau" "seau".
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80;
+}
+
+// Longueur d'un separateur UTF-8 courant a la position i (0 si aucun) :
+// espace insecable, guillemets << >>, apostrophes et tirets typographiques.
+inline size_t longueur_separateur_utf8(const char* t, size_t i, size_t n) {
+    const auto o = [&](size_t k) { return static_cast<unsigned char>(t[k]); };
+    if (i + 1 < n && o(i) == 0xC2 && (o(i + 1) == 0xA0 || o(i + 1) == 0xAB || o(i + 1) == 0xBB)) {
+        return 2;
+    }
+    if (i + 2 < n && o(i) == 0xE2 && o(i + 1) == 0x80) {
+        return 3;  // bloc U+2000-U+203F : ponctuation generale
+    }
+    return 0;
 }
 
 void extraire_mots(const char* texte, size_t longueur,
@@ -247,19 +262,47 @@ void extraire_mots(const char* texte, size_t longueur,
                    size_t& compteur_mots) {
     thread_local std::string mot;
     mot.clear();
+    size_t nb_lettres = 0;  // lettres, pas octets : "ou" accentue fait 3 octets mais 2 lettres
 
     auto vider = [&]() {
-        if (mot.size() >= 3) {
+        if (nb_lettres >= 3) {
             frequence_mots[mot]++;
             ++compteur_mots;
         }
         mot.clear();
+        nb_lettres = 0;
     };
 
     for (size_t i = 0; i < longueur; ++i) {
         unsigned char c = static_cast<unsigned char>(texte[i]);
-        if (est_caractere_mot(c)) {
-            mot += static_cast<char>(c | 0x20);  // tolower ASCII
+        const size_t sep = longueur_separateur_utf8(texte, i, longueur);
+        if (sep > 0) {
+            vider();
+            i += sep - 1;
+        } else if (est_caractere_mot(c)) {
+            if (c < 0x80) {
+                mot += static_cast<char>(c | 0x20);  // minuscule ASCII
+            } else if (c == 0xC3 && i + 1 < longueur) {
+                // CORRECTION ACCENTS : majuscules accentuees (A grave .. Thorn, sauf
+                // le signe multiplie C3 97) passees en minuscules, comme en Python :
+                // "Ecole" avec E accent aigu et "ecole" accentue comptent pour un seul mot.
+                unsigned char suivant = static_cast<unsigned char>(texte[i + 1]);
+                if (suivant >= 0x80 && suivant <= 0x9E && suivant != 0x97) {
+                    suivant = static_cast<unsigned char>(suivant + 0x20);
+                }
+                mot += static_cast<char>(c);
+                mot += static_cast<char>(suivant);
+                ++i;
+            } else if (c == 0xC5 && i + 1 < longueur &&
+                       static_cast<unsigned char>(texte[i + 1]) == 0x92) {
+                mot += "\xC5\x93";  // OE lie majuscule -> minuscule (Oeuvre)
+                ++i;
+            } else {
+                mot += static_cast<char>(c);
+            }
+            if (c < 0x80 || c >= 0xC0) {
+                ++nb_lettres;  // un octet de tete UTF-8 = une nouvelle lettre
+            }
         } else {
             vider();
         }
@@ -332,7 +375,7 @@ bool traiter_ligne_json(const std::string& ligne, simdjson::dom::parser& parseur
 
         statistiques.pages_traitees++;
 
-        std::string titre;
+        std::string_view titre;  // CORRECTION : std::string ne compile pas avec simdjson::dom
         if (doc["titre"].get(titre) == simdjson::SUCCESS) {
             extraire_mots(titre.data(), titre.size(),
                           statistiques.frequence_mots, statistiques.mots_traitees);
@@ -341,7 +384,7 @@ bool traiter_ligne_json(const std::string& ligne, simdjson::dom::parser& parseur
         if (doc["paragraphes"].error() == simdjson::SUCCESS &&
             doc["paragraphes"].is_array()) {
             for (auto paragraphe : doc["paragraphes"].get_array()) {
-                std::string texte;
+                std::string_view texte;
                 if (paragraphe.get(texte) == simdjson::SUCCESS) {
                     extraire_mots(texte.data(), texte.size(),
                                   statistiques.frequence_mots, statistiques.mots_traitees);
@@ -458,16 +501,13 @@ StatsGlobales traiter_parallel(const DonneesEntree& entree, int nb_threads,
                                                         nb_threads);
     std::vector<StatsLocales> resultats_par_thread(blocs.size());
 
-    #pragma omp parallel num_threads(nb_threads)
-    {
-        int id_thread = omp_get_thread_num();
-        #pragma omp for schedule(static)
-        for (size_t i = 0; i < blocs.size(); ++i) {
-            // Garde-fou : OpenMP peut creer moins de threads que demande
-            if (id_thread < static_cast<int>(resultats_par_thread.size())) {
-                traiter_bloc_fichier(donnees, blocs[i], resultats_par_thread[id_thread]);
-            }
-        }
+    // CORRECTION : indice signe (MSVC/OpenMP 2.0 refuse size_t) et resultats
+    // ranges par bloc plutot que par thread : aucun bloc ne peut etre ignore.
+    const long long nb_blocs = static_cast<long long>(blocs.size());
+    #pragma omp parallel for schedule(static) num_threads(nb_threads)
+    for (long long i = 0; i < nb_blocs; ++i) {
+        traiter_bloc_fichier(donnees, blocs[static_cast<size_t>(i)],
+                             resultats_par_thread[static_cast<size_t>(i)]);
     }
 
     StatsLocales resultats_fusionnes;
@@ -535,6 +575,10 @@ void afficher_statistiques(const StatsGlobales& statistiques, bool parallele, in
 // ---------------------------------------------------------------------------
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    // CORRECTION ACCENTS : la console Windows affiche l'UTF-8 au lieu de "Ã©"
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     std::string nom_fichier;
     int nb_threads = 0;
     size_t nb_top = 10;

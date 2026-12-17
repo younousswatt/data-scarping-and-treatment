@@ -6,6 +6,7 @@ Exploration web haute performance avec politesse, gestion d'erreurs et persistan
 
 import argparse
 import asyncio
+import codecs
 import concurrent.futures
 import json
 import math
@@ -52,7 +53,63 @@ AGENT_UTILISATEUR_DEFAUT = (
 )
 
 TAILLE_LOT_PERSISTANCE = 100
+
+# CORRECTION : une déclaration XML en tête de page fait échouer lxml sur une str
+DECLARATION_XML = re.compile(r'^\s*<\?xml[^>]*\?>', re.IGNORECASE)
+
+
+def _domaine_racine(valeur: str) -> str:
+    """'https://www.Example.com:443/x' ou 'www.example.com' -> 'example.com'."""
+    valeur = valeur.strip().lower()
+    hote = urlparse(valeur if '://' in valeur else '//' + valeur).hostname or valeur
+    return hote[4:] if hote.startswith('www.') else hote
 INTERVALLE_FLUSH_PERSISTANCE = 0.5
+
+# CORRECTION ACCENTS : encodage déclaré dans la page (<meta charset> ou http-equiv)
+CHARSET_META = re.compile(rb'<meta[^>]+charset\s*=\s*["\']?\s*([A-Za-z0-9_.:-]+)', re.IGNORECASE)
+CHARSET_EN_TETE = re.compile(r'charset\s*=\s*["\']?\s*([A-Za-z0-9_.:-]+)', re.IGNORECASE)
+
+
+def _encodage_valide(nom: Optional[str]) -> Optional[str]:
+    """Nom d'encodage connu de Python, ou None. latin-1 est lu en cp1252 comme les navigateurs."""
+    if not nom:
+        return None
+    try:
+        nom = codecs.lookup(nom.strip()).name
+    except LookupError:
+        return None
+    return 'cp1252' if nom in ('latin-1', 'iso8859-1', 'ascii') else nom
+
+
+def decoder_page(octets: bytes, content_type: Optional[str]) -> str:
+    """Décode une page comme un navigateur pour ne pas casser les accents.
+
+    Ordre : BOM, charset de l'en-tête HTTP, <meta charset> de la page,
+    UTF-8 strict, puis Windows-1252 (français des vieux sites).
+    Avant, aiohttp prenait UTF-8 dès que l'en-tête ne donnait pas de charset,
+    et les accents d'une page ISO-8859-1 devenaient des « � ».
+    """
+    if octets.startswith(codecs.BOM_UTF8):
+        return octets[len(codecs.BOM_UTF8):].decode('utf-8', errors='replace')
+    candidats = []
+    if content_type:
+        trouve = CHARSET_EN_TETE.search(content_type)
+        if trouve:
+            candidats.append(trouve.group(1))
+    trouve = CHARSET_META.search(octets[:4096])
+    if trouve:
+        candidats.append(trouve.group(1).decode('ascii', 'ignore'))
+    for nom in candidats:
+        encodage = _encodage_valide(nom)
+        if encodage:
+            try:
+                return octets.decode(encodage)
+            except UnicodeDecodeError:
+                continue
+    try:
+        return octets.decode('utf-8')
+    except UnicodeDecodeError:
+        return octets.decode('cp1252', errors='replace')
 
 
 @dataclass
@@ -137,6 +194,10 @@ class CrawlerMassif:
         self.limite_atteinte = False
         self.parseurs_robots: Dict[str, urllib.robotparser.RobotFileParser] = {}
         self._executeur: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        # Domaines autorisés normalisés une seule fois (sans port ni "www.")
+        self._domaines_autorises = {
+            _domaine_racine(d) for d in (config.domaines_autorises or []) if d
+        }
 
         # Chargement des URLs précédemment visitées
         self._charger_urls_visitees()
@@ -163,14 +224,16 @@ class CrawlerMassif:
         """
         lot_pages = []      # Enregistrements JSONL en attente d'écriture
         lot_visitees = []   # URLs visitées en attente d'écriture
-        dernier_flush = time.monotonic()
         try:
             async with aiofiles.open(self.config.fichier_sortie, 'a', encoding='utf-8') as f_sortie, \
                        aiofiles.open(self.config.fichier_visitees, 'a', encoding='utf-8') as f_visitees:
                 while True:
+                    # CORRECTION : délai fixe. L'ancien calcul pouvait tomber à 0 après une
+                    # pause de plus de 0,5 s ; wait_for(timeout=0) expire toujours, donc la
+                    # file n'était plus jamais vidée (CPU à 100 %, données perdues à l'arrêt).
                     try:
-                        attente = max(0.0, INTERVALLE_FLUSH_PERSISTANCE - (time.monotonic() - dernier_flush))
-                        element = await asyncio.wait_for(self.file_persistance.get(), timeout=attente)
+                        element = await asyncio.wait_for(self.file_persistance.get(),
+                                                         timeout=INTERVALLE_FLUSH_PERSISTANCE)
                     except asyncio.TimeoutError:
                         element = None
 
@@ -197,7 +260,6 @@ class CrawlerMassif:
                             lot_visitees.clear()
                         await f_sortie.flush()
                         await f_visitees.flush()
-                        dernier_flush = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -262,8 +324,8 @@ class CrawlerMassif:
 
         # Vérification des domaines autorisés
         if self.config.domaines_autorises:
-            autorises = {d.lower() for d in self.config.domaines_autorises}
-            if parsee.netloc.lower() not in autorises:
+            hote = (parsee.hostname or '').lower()
+            if not any(hote == d or hote.endswith('.' + d) for d in self._domaines_autorises):
                 return False
 
         # Vérification des extensions exclues
@@ -336,7 +398,9 @@ class CrawlerMassif:
             statut = reponse.status
             delai_apres = reponse.headers.get('Retry-After')
             if statut == 200:
-                contenu = await reponse.text(errors='replace')
+                if 'html' not in reponse.headers.get('Content-Type', 'text/html').lower():
+                    return statut, None, delai_apres  # CORRECTION : pas une page HTML
+                contenu = decoder_page(await reponse.read(), reponse.headers.get('Content-Type'))
                 return statut, contenu, delai_apres
             return statut, None, delai_apres
 
@@ -362,7 +426,9 @@ class CrawlerMassif:
         statut = reponse.status_code
         delai_apres = reponse.headers.get('Retry-After')
         if statut == 200:
-            return statut, reponse.text, delai_apres
+            if 'html' not in (reponse.headers.get('Content-Type') or 'text/html').lower():
+                return statut, None, delai_apres  # CORRECTION : pas une page HTML
+            return statut, decoder_page(reponse.content, reponse.headers.get('Content-Type')), delai_apres
         return statut, None, delai_apres
 
     async def _recuperer_page(self, url: str) -> Tuple[int, Optional[str]]:
@@ -421,10 +487,12 @@ class CrawlerMassif:
         domaine = self._domaine_de(url)
         if domaine not in self.parseurs_robots:
             parseur = urllib.robotparser.RobotFileParser()
-            parseur.set_url(f"https://{domaine}/robots.txt")
+            # CORRECTION : même schéma que la page (avant : toujours https)
+            url_robots = f"{urlparse(url).scheme}://{domaine}/robots.txt"
+            parseur.set_url(url_robots)
             try:
                 async with self.session_aiohttp.get(
-                    f"https://{domaine}/robots.txt",
+                    url_robots,
                     timeout=aiohttp.ClientTimeout(total=10),
                 ) as reponse:
                     if reponse.status == 200:
@@ -449,13 +517,15 @@ class CrawlerMassif:
     def _extraire_contenu(self, contenu_html: str, url: str) -> DonneesPage:
         """Extrait le contenu structuré d'une page HTML."""
         try:
-            arbre = html.fromstring(contenu_html)
+            arbre = html.fromstring(DECLARATION_XML.sub('', contenu_html, count=1))
 
             noeuds_titre = arbre.xpath('//title/text()')
             titre = noeuds_titre[0].strip() if noeuds_titre else "Pas de titre"
 
-            paragraphes = arbre.xpath('//p//text()')
-            paragraphes = [p.strip() for p in paragraphes if p and p.strip()]
+            # CORRECTION : un élément <p> = un paragraphe (avant : un fragment de texte
+            # par balise, donc un <p> contenant un lien comptait pour 3 paragraphes)
+            paragraphes = [' '.join(p.text_content().split()) for p in arbre.xpath('//p')]
+            paragraphes = [p for p in paragraphes if p]
 
             liens = arbre.xpath('//a/@href')
             liens_normalises = []
@@ -572,6 +642,12 @@ class CrawlerMassif:
             if normalisee and self._url_valide(normalisee):
                 self.urls_vues.add(normalisee)
                 await self.file_urls.put((normalisee, 0))
+
+        if self.file_urls.empty():
+            print("Rien à explorer : les URLs de départ sont déjà dans "
+                  f"{self.config.fichier_visitees}. La file d'URLs n'est pas sauvegardée, "
+                  "donc une reprise ne peut pas continuer. Supprimez ce fichier ou "
+                  "utilisez un autre --visited / --output.")
 
         self.statistiques['debut'] = time.time()
 

@@ -286,3 +286,50 @@ Pipeline conçu pour le traitement massif de données web avec des performances 
 ## Licence
 
 Ce projet est fourni à des fins éducatives et de recherche.
+
+---
+
+## Améliorations
+
+Cette version garde le fonctionnement d'origine : mêmes commandes, mêmes options, mêmes valeurs par défaut, mêmes fichiers de sortie (`scraped_data.jsonl`, `visited.txt`). Les ajouts sont à côté du code existant.
+
+### Accents
+
+Trois endroits cassaient les accents :
+
+- **Collecte.** Quand le serveur n'indique pas l'encodage dans l'en-tête HTTP, `aiohttp` lisait la page en UTF-8. Une page en ISO-8859-1 ou Windows-1252 donnait alors « r�seau ». Le collecteur lit maintenant l'encodage comme un navigateur : en-tête HTTP, puis `<meta charset>` de la page, puis UTF-8, puis Windows-1252. Même chose avec `--use-curl-cffi`.
+- **Traitement C++.** Les mots étaient découpés en ASCII seulement : « réseau » devenait « seau » et « données » « donn ». Les lettres accentuées font maintenant partie des mots, les majuscules accentuées passent en minuscules (« École » et « école » comptent pour un seul mot), et un mot compte ses lettres, pas ses octets (« où » n'est pas compté).
+- **Console Windows.** Le programme C++ affiche maintenant l'UTF-8 correctement sous Windows (plus de « Ã© »).
+
+### Corrections de bugs
+
+- Le processeur C++ ne compilait pas avec simdjson 3.6.0 (`std::string` remplacé par `std::string_view`).
+- L'écriture sur disque s'arrêtait après une pause de plus de 0,5 s : la file n'était plus vidée et les pages étaient perdues.
+- Une page XHTML commençant par `<?xml ... ?>` faisait échouer l'analyse.
+- Un `<p>` contenant un lien comptait pour plusieurs paragraphes.
+- Les fichiers qui ne sont pas du HTML (PDF sans extension, images) sont ignorés.
+- `robots.txt` est lu avec le même schéma que la page (http ou https).
+- `--allowed-domains` accepte `www.` et les sous-domaines (`example.com` autorise `www.example.com`).
+- Un message explique pourquoi rien n'est collecté quand les liens de départ sont déjà dans `visited.txt`.
+- Sous MSVC : boucle OpenMP avec un indice signé et `#warning` retiré.
+
+### Lanceur automatique
+
+Le lanceur enchaîne la collecte puis le traitement sans compiler quoi que ce soit.
+
+- **Windows :** double-clic sur `lancer.bat`.
+- **Linux / macOS :** `bash lancer.sh`.
+
+Au premier lancement, il crée un environnement Python et installe `collecteur/requirements.txt`. Il demande ensuite le lien et les réglages (profondeur, nombre de pages, etc.), lance la collecte, puis le traitement. Les résultats vont dans `resultats/<site>_<date>/` : `donnees.jsonl`, `rapport.json` et `top_mots.csv` (s'ouvre dans Excel).
+
+Sans questions :
+
+```bash
+python pipeline.py https://exemple.com -y --max-pages 300 --profondeur 2
+```
+
+Le lanceur reste sur le site donné (il passe `--allowed-domains` au collecteur) sauf si vous choisissez `--tous-domaines`. Il respecte `robots.txt` par défaut.
+
+Le traitement par défaut est `processeur/traitement.py`, en Python pur : mêmes comptes que le C++, sans compilation. Le C++ reste disponible avec `--moteur cpp` une fois compilé comme indiqué plus haut.
+
+Fichiers ajoutés : `pipeline.py`, `lancer.bat`, `lancer.sh`, `processeur/traitement.py` et `.gitignore`.
